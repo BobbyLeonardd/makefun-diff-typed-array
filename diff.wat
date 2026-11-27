@@ -5,15 +5,17 @@
   ;; a/b/prev/cur/trace are byte addresses; out receives [k, x].
   ;; Myers's greedy search exactly as makefun-diff 1.0.0 runs it: per diagonal the furthest x,
   ;; SENTINEL for a diagonal no path reaches, the deletion when a deletion and an insertion reach
-  ;; the same point, and a snake over every line equal in both.
+  ;; the same point, and a snake over every line equal in both. The inner loop walks pointers
+  ;; rather than re-deriving an index, and each step carries the two bounds it compares against.
   (func (export "search") (param $a i32) (param $alen i32) (param $b i32) (param $blen i32)
                           (param $prev i32) (param $cur i32) (param $trace i32) (param $cap i32)
                           (param $out i32) (result i32)
     (local $offset i32) (local $maxEdit i32) (local $size i32) (local $SENT i32)
-    (local $x i32) (local $d i32) (local $k i32) (local $i i32) (local $t i32)
-    (local $row i32) (local $p i32) (local $q i32) (local $rv i32) (local $av i32)
+    (local $x i32) (local $d i32) (local $k i32) (local $t i32)
+    (local $row i32) (local $p i32) (local $rv i32) (local $av i32)
     (local $xm i32) (local $xm0 i32) (local $canR i32) (local $canA i32)
-    (local $limit i32) (local $del i32) (local $swp i32) (local $found i32)
+    (local $limit i32) (local $avLim i32) (local $del i32) (local $swp i32) (local $found i32)
+    (local $pL i32) (local $pC i32) (local $pT i32) (local $pB i32)
 
     (local.set $SENT (i32.const 1073741823))
     (local.set $maxEdit (i32.add (local.get $alen) (local.get $blen)))
@@ -68,22 +70,18 @@
           (then
             (local.set $found (i32.const -1))
             (br $done)))
-        (local.set $i (i32.sub (local.get $offset) (local.get $d)))
-        (local.set $t (local.get $row))
+        (local.set $pL (i32.add (local.get $prev) (i32.shl (i32.sub (i32.sub (local.get $offset) (local.get $d)) (i32.const 1)) (i32.const 2))))
+        (local.set $pC (i32.add (local.get $cur) (i32.shl (i32.sub (local.get $offset) (local.get $d)) (i32.const 2))))
+        (local.set $pT (i32.add (local.get $trace) (i32.shl (local.get $row) (i32.const 2))))
         (local.set $k (i32.sub (i32.const 0) (local.get $d)))
         (block $kdone
           (loop $kloop
-            (local.set $q (i32.shl (local.get $i) (i32.const 2)))
-            (local.set $rv
-              (i32.load (i32.add (i32.add (local.get $prev) (local.get $q)) (i32.const -4))))
-            (local.set $av
-              (i32.load (i32.add (i32.add (local.get $prev) (local.get $q)) (i32.const 4))))
-            ;; canRemove: rv - 1 < alen   canAdd: av - 2 - k < blen
+            (local.set $rv (i32.load (local.get $pL)))
+            (local.set $av (i32.load offset=8 (local.get $pL)))
+            ;; canRemove: rv - 1 < alen    canAdd: av < blen + 2 + k
             (local.set $canR (i32.lt_u (i32.sub (local.get $rv) (i32.const 1)) (local.get $alen)))
-            (local.set $canA
-              (i32.lt_u
-                (i32.sub (i32.sub (local.get $av) (i32.const 2)) (local.get $k))
-                (local.get $blen)))
+            (local.set $avLim (i32.add (i32.add (local.get $blen) (i32.const 2)) (local.get $k)))
+            (local.set $canA (i32.lt_u (local.get $av) (local.get $avLim)))
             (if (i32.or (local.get $canR) (local.get $canA))
               (then
                 ;; The candidate further into the old text, the deletion when both reach one point.
@@ -104,38 +102,42 @@
                 (local.set $limit (i32.add (local.get $blen) (local.get $k)))
                 (if (i32.ge_s (local.get $limit) (local.get $alen))
                   (then (local.set $limit (local.get $alen))))
+                ;; b - k*4 wraps as i32; the sum with xm*4 is the byte address of B[xm - k].
+                (local.set $pB (i32.sub (local.get $b) (i32.shl (local.get $k) (i32.const 2))))
                 (block $snakeDone
                   (loop $snake
                     (br_if $snakeDone (i32.ge_s (local.get $xm) (local.get $limit)))
                     (br_if $snakeDone
                       (i32.ne
                         (i32.load (i32.add (local.get $a) (i32.shl (local.get $xm) (i32.const 2))))
-                        (i32.load
-                          (i32.add
-                            (local.get $b)
-                            (i32.shl (i32.sub (local.get $xm) (local.get $k)) (i32.const 2))))))
+                        (i32.load (i32.add (local.get $pB) (i32.shl (local.get $xm) (i32.const 2))))))
                     (local.set $xm (i32.add (local.get $xm) (i32.const 1)))
                     (br $snake)))
+                (i32.store (local.get $pC) (i32.add (local.get $xm) (i32.const 1)))
                 (i32.store
-                  (i32.add (local.get $cur) (local.get $q))
-                  (i32.add (local.get $xm) (i32.const 1)))
-                (i32.store
-                  (i32.add (local.get $trace) (i32.shl (local.get $t) (i32.const 2)))
+                  (local.get $pT)
                   (i32.add (i32.shl (local.get $xm0) (i32.const 1)) (local.get $del)))
-                (if
-                  (i32.and
-                    (i32.eq (local.get $xm) (local.get $alen))
-                    (i32.eq (i32.sub (local.get $xm) (local.get $k)) (local.get $blen)))
+                (if (i32.eq (local.get $xm) (local.get $alen))
                   (then
-                    (i32.store (local.get $out) (local.get $k))
-                    (i32.store offset=4 (local.get $out) (local.get $xm))
-                    (local.set $found (local.get $d))
-                    (br $kdone))))
+                    (if (i32.eq (i32.sub (local.get $xm) (local.get $k)) (local.get $blen))
+                      (then
+                        (i32.store (local.get $out) (local.get $k))
+                        (i32.store offset=4 (local.get $out) (local.get $xm))
+                        (local.set $found (local.get $d))
+                        (br $kdone)
+                      )
+                    )
+                  )
+                )
+              )
               (else
-                (i32.store (i32.add (local.get $cur) (local.get $q)) (local.get $SENT))))
+                (i32.store (local.get $pC) (local.get $SENT))
+              )
+            )
             (local.set $k (i32.add (local.get $k) (i32.const 2)))
-            (local.set $i (i32.add (local.get $i) (i32.const 2)))
-            (local.set $t (i32.add (local.get $t) (i32.const 1)))
+            (local.set $pL (i32.add (local.get $pL) (i32.const 8)))
+            (local.set $pC (i32.add (local.get $pC) (i32.const 8)))
+            (local.set $pT (i32.add (local.get $pT) (i32.const 4)))
             (br_if $kloop (i32.le_s (local.get $k) (local.get $d)))))
         (if (local.get $found) (then (br $done)))
         (local.set $swp (local.get $prev))
