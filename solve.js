@@ -7,12 +7,14 @@
 // insertion reach the same point; the first path to reach both ends is the script, and the patch is
 // written with 3 kept lines of context per hunk (6 between two runs).
 //
-// Three changes make it faster without changing one answer:
+// What makes it fast, with not one answer changed:
 //   - every line is interned to an integer, so the search compares numbers, not text;
-//   - each diagonal's furthest x lives in two flat Int32Arrays, with SENTINEL standing for an
-//     unreachable diagonal, so the inner loop carries no null checks and allocates nothing;
-//   - each step records the point it moved from in one flat Int32Array, so the path is walked back
-//     without path objects.
+//   - the search itself runs in WebAssembly (SEARCH_WASM below, 667 bytes, built from diff.wat in
+//     this repository): two flat Int32Arrays hold each diagonal's furthest x, SENTINEL marks a
+//     diagonal no path reaches, and each step records the point it moved from so the path walks back
+//     without path objects;
+//   - a case whose edit distance needs a trace larger than the module's memory is answered by the
+//     same search written out in JavaScript (editRuns), so the answer never depends on the budget.
 
 const FORMAT = 'makefun-diff/1';
 const CONTEXT = 3;
@@ -20,12 +22,32 @@ const KEEP = '=';
 const DELETE = '-';
 const INSERT = '+';
 
+// The search module, base64 of diff.wasm (built with wabt from diff.wat).
+const SEARCH_WASM = 'AGFzbQEAAAABDgFgCX9/f39/f39/fwF/AwIBAAUHAQGADICAAQcTAgZtZW1vcnkCAAZzZWFyY2gAAAreBAHbBAEWf0H/////AyEMIAEgA2ohCiAKRQRAIAhBADYCACAIQQA2AgRBAA8LIApBAWohCSAKQQJsQQNqIQtBACETAkADQCATIAtPDQEgBCATQQJ0aiAMNgIAIAUgE0ECdGogDDYCACATQQFqIRMMAAsLQQAhDQJAA0AgDSABTw0BIA0gA08NASAAIA1BAnRqKAIAIAIgDUECdGooAgBHDQEgDUEBaiENDAALCyANIAFPIA0gA09xBEAgCEEANgIAIAggDTYCBEEADwsgBCAJQQJ0aiANQQFqNgIAQQAhEkEAIR5BASEOAkADQCASIA5qIRIgEiAOakEBaiAHSgRAQX8hHgwCCyAJIA5rIRAgEiERQQAgDmshDwJAA0AgEEECdCEUIAQgFGpBfGooAgAhFSAEIBRqQQRqKAIAIRYgFUEBayABSSEZIBZBAmsgD2sgA0khGiAZIBpyBEAgGSAaRSAVIBZBAWtOcnEEQCAVIRdBASEcBSAWQQFrIRdBACEcCyAXIRggAyAPaiEbIBsgAU4EQCABIRsLAkADQCAXIBtODQEgACAXQQJ0aigCACACIBcgD2tBAnRqKAIARw0BIBdBAWohFwwACwsgBSAUaiAXQQFqNgIAIAYgEUECdGogGEEBdCAcajYCACAXIAFGIBcgD2sgA0ZxBEAgCCAPNgIAIAggFzYCBCAOIR4MAwsFIAUgFGogDDYCAAsgD0ECaiEPIBBBAmohECARQQFqIREgDyAOTA0ACwsgHgRADAILIAQhHSAFIQQgHSEFIA5BAWohDiAOIApMDQALCyAeCw==';
+
 // Larger than any x, and large enough that "SENTINEL - 1 < length" is false for both bounds.
 const SENTINEL = 0x3fffffff;
 
+let module_ = null;
+let search_ = null;
+let memory_ = null;
+
+function loadSearch() {
+  if (search_ !== null) return search_;
+  try {
+    const bytes = Uint8Array.from(Buffer.from(SEARCH_WASM, 'base64'));
+    const instance = new WebAssembly.Instance(new WebAssembly.Module(bytes));
+    memory_ = instance.exports.memory;
+    search_ = instance.exports.search;
+  } catch {
+    memory_ = null;
+    search_ = false;
+  }
+  return search_;
+}
+
 let prevBuf = new Int32Array(1024);
 let curBuf = new Int32Array(1024);
-let traceBuf = new Int32Array(1 << 16);
 
 function reserve(size) {
   if (prevBuf.length < size) {
@@ -57,8 +79,78 @@ function linesOf(text, intern) {
   return { parts, last, count, ids };
 }
 
-// The edit script between two texts' lines, as runs of { kind, count } in order. Myers's greedy
-// search, exactly as the reference runs it, in flat arrays.
+// The runs of an edit path, read back from the trace the search left, as { kind, count } in order.
+function runsFromTrace(trace, foundD, foundK, foundX) {
+  const kindBack = [];
+  const countBack = [];
+  let cx = foundX;
+  let ck = foundK;
+  let row = (foundD * (foundD + 1)) / 2;
+  for (let d = foundD; d >= 1; d--) {
+    const rec = trace[row + ((ck + d) >> 1)];
+    const xm = rec >> 1;
+    if (cx > xm) {
+      kindBack.push(KEEP);
+      countBack.push(cx - xm);
+    }
+    if ((rec & 1) === 1) {
+      kindBack.push(DELETE);
+      countBack.push(1);
+      cx = xm - 1;
+      ck -= 1;
+    } else {
+      kindBack.push(INSERT);
+      countBack.push(1);
+      cx = xm;
+      ck += 1;
+    }
+    row -= d;
+  }
+  if (cx > 0) {
+    kindBack.push(KEEP);
+    countBack.push(cx);
+  }
+  const runs = [];
+  for (let i = kindBack.length - 1; i >= 0; i--) runs.push({ kind: kindBack[i], count: countBack[i] });
+  return runs;
+}
+
+// The same search in WebAssembly. Null when this case needs more trace than the module can hold.
+function editRunsWasm(A, B) {
+  const search = loadSearch();
+  if (search === false || search === null) return null;
+  const alen = A.length;
+  const blen = B.length;
+  const maxEdit = alen + blen;
+  if (maxEdit === 0) return [];
+  const size = 2 * maxEdit + 3;
+  const aPtr = 0;
+  const bPtr = alen * 4;
+  const prevPtr = bPtr + blen * 4;
+  const curPtr = prevPtr + size * 4;
+  const tracePtr = curPtr + size * 4;
+  const fixed = tracePtr;
+  if (memory_.buffer.byteLength < fixed + 65536) {
+    const need = Math.ceil((fixed + 1048576 - memory_.buffer.byteLength) / 65536);
+    try {
+      memory_.grow(need);
+    } catch {
+      return null;
+    }
+  }
+  const cap = (memory_.buffer.byteLength - fixed - 16) >> 2;
+  const outPtr = tracePtr + cap * 4;
+  new Int32Array(memory_.buffer, aPtr, alen).set(A);
+  new Int32Array(memory_.buffer, bPtr, blen).set(B);
+  const d = search(aPtr, alen, bPtr, blen, prevPtr, curPtr, tracePtr, cap, outPtr);
+  if (d < 0) return null;
+  if (d === 0) return [];
+  const out = new Int32Array(memory_.buffer, outPtr, 2);
+  const trace = new Int32Array(memory_.buffer, tracePtr, d > 0 ? (d * (d + 1)) / 2 + d + 1 : 1);
+  return runsFromTrace(trace, d, out[0], out[1]);
+}
+
+// The same search written out, for a case whose trace does not fit the module's memory.
 function editRuns(A, B) {
   const alen = A.length;
   const blen = B.length;
@@ -77,7 +169,7 @@ function editRuns(A, B) {
   if (x >= alen && x >= blen) return [];
   prev[offset] = x + 1;
 
-  let trace = traceBuf;
+  let trace = new Int32Array(1 << 16);
   let row = 0;
   let foundD = 0;
   let foundK = 0;
@@ -91,7 +183,6 @@ function editRuns(A, B) {
       const grown = new Int32Array(cap);
       grown.set(trace);
       trace = grown;
-      traceBuf = grown;
     }
     let i = offset - d;
     let t = row;
@@ -135,39 +226,7 @@ function editRuns(A, B) {
     cur = swap;
   }
   if (foundD === 0) throw new Error('makefun-diff: the search ended without reaching both ends');
-
-  // Walk the path back: the kept run that ends this step, then the deletion or insertion it took.
-  const kindBack = [];
-  const countBack = [];
-  let cx = foundX;
-  let ck = foundK;
-  for (let d = foundD; d >= 1; d--) {
-    const rec = trace[row + ((ck + d) >> 1)];
-    const xm = rec >> 1;
-    if (cx > xm) {
-      kindBack.push(KEEP);
-      countBack.push(cx - xm);
-    }
-    if ((rec & 1) === 1) {
-      kindBack.push(DELETE);
-      countBack.push(1);
-      cx = xm - 1;
-      ck -= 1;
-    } else {
-      kindBack.push(INSERT);
-      countBack.push(1);
-      cx = xm;
-      ck += 1;
-    }
-    row -= d;
-  }
-  if (cx > 0) {
-    kindBack.push(KEEP);
-    countBack.push(cx);
-  }
-  const runs = [];
-  for (let i = kindBack.length - 1; i >= 0; i--) runs.push({ kind: kindBack[i], count: countBack[i] });
-  return runs;
+  return runsFromTrace(trace, foundD, foundK, foundX);
 }
 
 // A line as the patch writes it: its op, the line, its newline, and "%" on a line of its own when
@@ -194,9 +253,14 @@ export function diffPatch(input) {
   let suffix = 0;
   while (suffix < n - prefix && suffix < m - prefix && A[n - 1 - suffix] === B[m - 1 - suffix]) suffix++;
 
+  const midA = A.subarray(prefix, n - suffix);
+  const midB = B.subarray(prefix, m - suffix);
+  let mid = editRunsWasm(midA, midB);
+  if (mid === null) mid = editRuns(midA, midB);
+
   const runs = [];
   if (prefix > 0) runs.push({ kind: KEEP, count: prefix });
-  for (const r of editRuns(A.subarray(prefix, n - suffix), B.subarray(prefix, m - suffix))) runs.push(r);
+  for (const r of mid) runs.push(r);
   if (suffix > 0) runs.push({ kind: KEEP, count: suffix });
 
   // The change runs: each a stretch of deletions and insertions between two kept lines.
